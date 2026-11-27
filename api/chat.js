@@ -91,41 +91,59 @@ export default async function handler(req, res) {
       }
     }
 
+    // keep only recent history; images only in the LAST message
+    const recent = messages.slice(-10).map((m, i, arr) => {
+      if (Array.isArray(m.content) && i !== arr.length - 1) {
+        const text = m.content
+          .filter(p => p.type === 'text')
+          .map(p => p.text)
+          .join(' ');
+        return { ...m, content: text || '[image]' };
+      }
+      return m;
+    });
+
+    const hasImage = recent.some(m =>
+      Array.isArray(m.content) &&
+      m.content.some(p => p.type === 'image_url')
+    );
+
+    const payload = {
+      model: hasImage ? 'qwen/qwen3.6-27b' : 'openai/gpt-oss-120b',
+      messages: [{ role: 'system', content: systemContent }, ...recent],
+      max_tokens: 2048,
+      reasoning_effort: hasImage ? 'none' : 'low'
+    };
+
     const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Authorization': `Bearer ${process.env.GROQ_API_KEY}`
       },
-      body: JSON.stringify((() => {
-          const hasImage = messages.some(m =>
-            Array.isArray(m.content) &&
-            m.content.some(part => part.type === 'image_url')
-          );
-          const payload = {
-            model: hasImage ? 'qwen/qwen3.6-27b' : 'openai/gpt-oss-120b',
-            messages: [
-              { role: 'system', content: systemContent },
-              ...messages
-            ],
-            max_tokens: 1024
-          };
-        if (hasImage) {
-  payload.reasoning_effort = 'none';
-        }
-          return payload;
-        })())
-      });
+      body: JSON.stringify(payload)
+    });
 
     const data = await response.json();
-    if (!response.ok || !data.choices) {
-  console.error('Groq API error:', JSON.stringify(data));
-  return res.status(500).json({ error: data.error?.message || 'Groq request failed' });
-}
-const rawContent = data.choices[0].message.content;
-const cleanContent = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-return res.status(200).json({ content: cleanContent });
+
+    if (!response.ok || !data.choices?.length) {
+      console.error('Groq API error:', response.status, JSON.stringify(data));
+      return res.status(response.status === 429 ? 429 : 500).json({
+        error: data.error?.message || 'Groq request failed',
+        code: response.status
+      });
+    }
+
+    const raw = data.choices[0].message?.content || '';
+    const clean = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+
+    if (!clean) {
+      return res.status(502).json({ error: 'Empty reply from model' });
+    }
+
+    return res.status(200).json({ content: clean });
   } catch (err) {
+    console.error('chat error:', err);
     return res.status(500).json({ error: err.message });
   }
 }
